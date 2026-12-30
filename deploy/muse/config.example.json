@@ -1,0 +1,15 @@
+{
+  "listen": ["127.0.0.1:8765"],
+  "connector_listen": ["100.64.0.10:8767"],
+  "state_dir": "~/.local/share/conduit-muse/state",
+  "api_key_file": "~/.config/conduit-muse-bridge/api_key",
+  "reply_token_file": "~/.config/conduit-muse-bridge/reply_token",
+  "bots": {
+    "muse": {
+      "display_name": "Muse",
+      "delivery": "inbox",
+      "ignore_groups": false,
+      "connector_token_file": "~/.config/conduit-muse-bridge/muse.connector_token"
+    }
+  }
+}

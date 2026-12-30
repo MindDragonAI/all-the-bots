@@ -1,0 +1,17 @@
+[Unit]
+Description=All the Bots! — Muse inbox bridge
+
+[Service]
+ExecStart=%h/.local/share/conduit-muse/current/bin/conduit-dev-bridge serve --config %h/.config/conduit-muse-bridge/config.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=default.target

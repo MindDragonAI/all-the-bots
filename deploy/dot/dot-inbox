@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Non-interactive client for the dot inbox."""
+
+import argparse
+import datetime
+import http.client
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent
+MAX_FILE = 64 * 1024
+REQUEST_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    RecursionError,
+    http.client.HTTPException,
+)
+
+
+class UsageError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError("invalid arguments")
+
+
+def arguments(argv):
+    common = Parser(add_help=False, allow_abbrev=False)
+    common.add_argument("--json", action="store_true")
+    common.add_argument("--bot")
+    parser = Parser(parents=[common], add_help=False, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("check", "pickup", "claim", "status", "reply"):
+        command = commands.add_parser(
+            name, parents=[common], add_help=False, allow_abbrev=False
+        )
+        if name in ("claim", "status", "reply"):
+            command.add_argument("--id", required=True)
+        if name == "reply":
+            sources = command.add_mutually_exclusive_group(required=True)
+            sources.add_argument("--text")
+            sources.add_argument("--stdin", action="store_true")
+            sources.add_argument("--reply-file")
+    args = parser.parse_args(argv)
+    if hasattr(args, "id") and not args.id.strip():
+        raise UsageError("empty id")
+    return args
+
+
+def credential():
+    fd = os.open(ROOT / "dot.credential", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError
+        token = file.read().strip()
+    if not token or not all(33 <= c <= 126 for c in token):
+        raise ValueError
+    return token.decode("ascii")
+
+
+def reply_text(args):
+    if args.stdin:
+        text = sys.stdin.buffer.read().decode("utf-8")
+    elif args.reply_file is not None:
+        name = args.reply_file
+        if not name or "/" in name or "\\" in name or ".." in name or name == ".":
+            raise UsageError("invalid reply filename")
+        directory = os.open(ROOT / "replies", os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError
+            data = file.read(MAX_FILE + 1)
+            if len(data) > MAX_FILE:
+                raise ValueError
+            text = data.decode("utf-8")
+    else:
+        text = args.text
+    text = (
+        text.removesuffix("\r\n") if text.endswith("\r\n") else text.removesuffix("\n")
+    )
+    if not text.strip():
+        raise UsageError("empty reply")
+    return text
+
+
+def request(route, payload, token, log):
+    url = urlsplit(os.environ["DOT_GATE_URL"])
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+    ):
+        raise ValueError
+    connection = (
+        http.client.HTTPSConnection
+        if url.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    conn = connection(url.hostname, url.port, timeout=60)
+    log["http"] = None
+    try:
+        conn.request(
+            "POST",
+            url.path.rstrip("/") + "/dot/" + route,
+            json.dumps(payload, ensure_ascii=False).encode(),
+            {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        log["http"] = response.status
+        data = response.read(8_000_001)
+        if len(data) > 8_000_000:
+            raise ValueError
+    finally:
+        conn.close()
+    if not 200 <= response.status < 300:
+        return {"ok": False, "error": f"gate returned HTTP {response.status}"}
+    result = json.loads(data)
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise ValueError
+    return result
+
+
+def run(args, log, token):
+    if args.command in ("check", "pickup"):
+        result = request("list", {}, token, log)
+        if not result["ok"] or args.command == "check":
+            return result
+        messages = result["result"]["messages"]
+        claims = []
+        for message in messages:
+            key = message["id"]
+            try:
+                claimed = request("claim", {"id": key}, token, log)
+            except REQUEST_ERRORS:
+                claimed = {"ok": False}
+            claim = {"id": key, "ok": claimed["ok"]}
+            if not claim["ok"]:
+                claim["error"] = "claim failed"
+            claims.append(claim)
+        result["claims"] = claims
+        result["ok"] = all(item["ok"] for item in claims)
+        return result
+    payload = {"id": args.id}
+    if args.command == "reply":
+        payload["text"] = reply_text(args)
+    return request(args.command, payload, token, log)
+
+
+def main(argv):
+    log = {"command": None, "id": None, "http": None}
+    token = None
+    try:
+        args = arguments(argv)
+        if not os.getenv("DOT_GATE_URL", "").strip():
+            raise UsageError(
+                "Set DOT_GATE_URL to the trusted gate URL "
+                "(for example, http://<bridge-host-tailnet-ip>:18802)"
+            )
+        log.update(command=args.command, id=getattr(args, "id", None))
+        token = credential()
+        result = run(args, log, token)
+        code = 0 if result["ok"] else 1
+    except UsageError as exc:
+        result, code = {"ok": False, "error": str(exc)}, 2
+    except REQUEST_ERRORS:
+        result, code = (
+            {"ok": False, "error": "check credential, input and gate connection"},
+            1,
+        )
+    if token and token in json.dumps(result):
+        result, code = {"ok": False, "error": "unsafe response"}, 1
+    log.update(time=datetime.datetime.now().astimezone().isoformat(), ok=result["ok"])
+    try:
+        fd = os.open(
+            ROOT / "dot-inbox.log.jsonl",
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+        with os.fdopen(fd, "a") as file:
+            os.fchmod(fd, 0o600)
+            message_id = log["id"] or ""
+            if token and (token in message_id or json.dumps(token)[1:-1] in message_id):
+                log["id"] = "<redacted>"
+            file.write(json.dumps(log) + "\n")
+    except OSError:
+        result["log_error"] = "cannot write local log"
+    print(json.dumps(result))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

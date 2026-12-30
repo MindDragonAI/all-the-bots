@@ -1,0 +1,22 @@
+{
+  "listen": ["127.0.0.1:18800"],
+  "connector_listen": ["127.0.0.1:18801"],
+  "state_dir": "~/.local/share/conduit-dot/state",
+  "api_key_file": "~/.config/conduit-dot-bridge/api_key",
+  "reply_token_file": "~/.config/conduit-dot-bridge/reply_token",
+  "inbox_claim_lease_s": 1800,
+  "bots": {
+    "dot": {
+      "display_name": "Dot",
+      "delivery": "inbox",
+      "ignore_groups": false,
+      "late_push": {
+        "enabled": true,
+        "profile": "dot",
+        "url": "http://127.0.0.1:8642",
+        "key_file": "~/.config/conduit-dot-bridge/hermes-api-key"
+      },
+      "connector_token_file": "~/.config/conduit-dot-bridge/dot.connector_token"
+    }
+  }
+}
