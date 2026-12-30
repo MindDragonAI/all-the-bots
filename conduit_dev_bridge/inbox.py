@@ -293,6 +293,11 @@ class Inbox:
             )
 
     def wait_for_reply(self, key, reservation, seconds, heartbeat):
+        def adapter_failed(row):
+            return row["status"] == "needs_approval" and (
+                row["status_note"] or ""
+            ).startswith("adapter")
+
         deadline = time.monotonic() + seconds
         beat = time.monotonic() + self.cfg["keepalive_s"]
         while not self.closed.is_set():
@@ -302,12 +307,17 @@ class Inbox:
                 beat = now + self.cfg["keepalive_s"]
             with self.store.db() as db:
                 row = db.execute(
-                    "SELECT status,reply FROM inbox_messages WHERE id=? AND reservation=?",
+                    "SELECT status,status_note,reply FROM inbox_messages WHERE id=? AND reservation=?",
                     (key, reservation),
                 ).fetchone()
             if row and row["status"] == "answered":
                 return row["reply"]
-            if not row or row["status"] == "canceled" or now >= deadline:
+            if (
+                not row
+                or row["status"] == "canceled"
+                or adapter_failed(row)
+                or now >= deadline
+            ):
                 break
             self.closed.wait(min(0.25, deadline - now, beat - now))
 
@@ -317,12 +327,15 @@ class Inbox:
                 "UPDATE inbox_messages SET reservation=NULL,reservation_pid=NULL WHERE id=? AND reservation=?",
                 (key, reservation),
             )
-            # Cancellation may have raced the final poll.
-            if db.execute(
-                "SELECT 1 FROM inbox_messages WHERE id=? AND status='canceled'",
-                (key,),
-            ).fetchone():
+            # A terminal status may have raced the final poll.
+            row = db.execute(
+                "SELECT status,status_note,bot FROM inbox_messages WHERE id=?", (key,)
+            ).fetchone()
+            if row and row["status"] == "canceled":
                 return "That message was canceled."
+            if row and adapter_failed(row):
+                name = self.display_name(row["bot"])
+                return f"{name} couldn't answer this message. Please ask again."
         return None
 
     def turn(

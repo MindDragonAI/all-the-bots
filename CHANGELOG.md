@@ -2,6 +2,8 @@
 
 ## 1.3.0 (unreleased)
 
+- Keep Devin replies after explicitly rejected local searches, block access to overflow files and retry guard failures once in a fresh session without tools. Recognize Devin’s MCP wrapper for allowed read-only gbrain calls. Direct and group waits report adapter failures immediately and keep waiting through pull bot approval requests.
+
 - Prepare the All the Bots! public release with setup guides for each assistant and group participation enabled in the deployment examples. The dot helper now requires `DOT_GATE_URL`.
 - Add bounded inline waits for inbox bots, shorter notices and plain replies. Late room answers appear on a later turn of that bot in the same room. Bot Chat push handles direct replies only.
 - Devin inbox adapters can opt into Ask mode, normal user configuration, filtered one-time read permissions and persistent sessions per conversation. Confined mode remains the default.

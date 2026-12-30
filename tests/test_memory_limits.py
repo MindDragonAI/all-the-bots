@@ -2,13 +2,14 @@
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from conduit_dev_bridge.adapters import acp, generate
+from conduit_dev_bridge.adapters import DEVIN_CONFIG, acp, generate, poll
 from conduit_dev_bridge.memory import Conversation, permits, read_roots
 from conduit_dev_bridge.memory_config import MemoryPolicyError, generated_config
 
@@ -173,6 +174,8 @@ class MemoryLimits(unittest.TestCase):
                 },
             }
             self.assertEqual(allowed(call), expected)
+            call["_meta"]["cognition.ai/inferenceToolName"] = "mcp_call_tool"
+            self.assertEqual(allowed(call), expected)
             call["_meta"]["cognition.ai/toolName"] = "mcp__other__recall"
             self.assertFalse(allowed(call))
 
@@ -329,31 +332,215 @@ class MemoryLimits(unittest.TestCase):
         self.assertEqual(generate(self.bot, self.row, 5), "fresh")
 
     def test_overflow_scope(self):
-        overflow = self.home / "devin-overflows-1000"
-        overflow.mkdir()
-        with patch("conduit_dev_bridge.memory.OVERFLOW", overflow):
-            with generated_config(self.memory) as config:
-                deny = json.loads(config.read_text())["permissions"]["deny"]
-                self.assertNotIn(f"Read({overflow}/**)", deny)
-            (overflow / "alias").symlink_to(self.home / "other")
-            for path, expected in (
-                (overflow / "output", True),
-                (overflow / "alias", False),
-                (self.home / "devin-overflows-1001/output", False),
+        with generated_config(self.memory) as config:
+            deny = json.loads(config.read_text())["permissions"]["deny"]
+            self.assertIn("Read(/tmp/devin-overflows-*/**)", deny)
+        for uid in (os.getuid(), 1001):
+            path = f"/tmp/devin-overflows-{uid}/example/content.txt"
+            alias = self.memory.cwd / str(uid)
+            alias.symlink_to(path)
+            for target, cwd in (
+                (path, self.memory.cwd),
+                (path, "/tmp"),
+                (alias, self.memory.cwd),
             ):
-                self.assertEqual(
-                    permits(
-                        {
-                            "toolCall": {
-                                "kind": "read",
-                                "rawInput": {"file_path": str(path)},
-                            }
-                        },
-                        [],
-                        self.memory.cwd,
-                    ),
-                    expected,
-                )
+                call = {"kind": "read", "rawInput": {"file_path": str(target)}}
+                self.assertFalse(permits({"toolCall": call}, [], cwd))
+
+    def test_search_notifications(self):
+        path = "/tmp/devin-overflows-1000/example/content.txt"
+        grep = {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-81b9df8b",
+            "title": """Search for '"fact_id"'""",
+            "kind": "search",
+            "locations": [{"path": path}],
+            "rawInput": {"query": '"fact_id"', "path": path},
+            "_meta": {"cognition.ai/inferenceToolName": "grep"},
+        }
+        denied = {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": grep["toolCallId"],
+            "status": "failed",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": f"Read access to '{path}' was denied by a deny rule in the user settings.",
+                    },
+                }
+            ],
+            "_meta": {
+                "cognition.ai/rejected": True,
+                "cognition.ai/inferenceToolName": "grep",
+            },
+        }
+
+        def prompt(*updates):
+            self.memory.session = "existing"
+            messages = [{"id": i, "result": {}} for i in (1, 2, 4)]
+            messages.extend(
+                {"method": "session/update", "params": {"update": u}} for u in updates
+            )
+            messages.append({"id": 5, "result": {"stopReason": "end_turn"}})
+            proc = Mock(stdout=map(json.dumps, messages))
+            return acp(proc, "question", str(self.memory.cwd), False, 0, self.memory)
+
+        reply = {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "ok"},
+        }
+        listing = {
+            "sessionUpdate": "tool_call",
+            "title": "Listed MCP tools for gbrain",
+            "rawInput": {"server_name": "gbrain"},
+            "_meta": {"cognition.ai/inferenceToolName": "mcp_list_tools"},
+        }
+        recall = {
+            "sessionUpdate": "tool_call",
+            "title": "Calling recall from gbrain",
+            "rawInput": {"query": "Conduit", "limit": 100},
+            "_meta": {
+                "cognition.ai/toolName": "mcp__gbrain__recall",
+                "cognition.ai/eventType": "mcp_tool_call",
+                "cognition.ai/inferenceToolName": "mcp_call_tool",
+            },
+        }
+        self.assertEqual(prompt(listing, recall, grep, denied, reply), "ok")
+        for call in (
+            dict(grep, kind="glob", _meta={"cognition.ai/inferenceToolName": "glob"}),
+            dict(grep, kind="other"),
+        ):
+            self.assertEqual(prompt(call, denied, reply), "ok")
+        for updates in (
+            (dict(grep, _meta={}), denied),
+            (dict(grep, kind="glob", _meta={}), denied),
+            (grep,),
+            (grep, dict(denied, status="completed")),
+            (grep, dict(denied, _meta={})),
+            (grep, dict(denied, toolCallId="other")),
+            (grep, dict(grep, toolCallId="other"), denied),
+            (dict(grep, toolCallId=None), denied),
+            (dict(grep, status="completed"), denied),
+            (dict(grep, status="failed"), denied),
+            (dict(grep, rawInput={"server_name": "other"}), denied),
+            (dict(grep, toolName="mcp__other__search"), denied),
+            *(
+                (dict(grep, kind=k), denied)
+                for k in ("execute", "exec", "edit", "write", "fetch", "mcp")
+            ),
+        ):
+            with self.subTest(updates=updates), self.assertRaises(MemoryPolicyError):
+                prompt(*updates, reply)
+
+    def test_retry_budget(self):
+        with (
+            patch(
+                "conduit_dev_bridge.adapters.invoke",
+                side_effect=[MemoryPolicyError("blocked"), "ok"],
+            ) as invoke,
+            patch(
+                "conduit_dev_bridge.adapters.time.monotonic",
+                side_effect=[100, 110, 112],
+            ),
+        ):
+            self.assertEqual(generate(self.bot, self.row, 30), "ok")
+            self.assertEqual(invoke.call_args.args[4], 18)
+        with (
+            patch(
+                "conduit_dev_bridge.adapters.invoke",
+                side_effect=MemoryPolicyError("blocked"),
+            ) as invoke,
+            patch("conduit_dev_bridge.adapters.time.monotonic", side_effect=[100, 129]),
+            self.assertRaises(MemoryPolicyError),
+        ):
+            generate(self.bot, self.row, 30)
+        invoke.assert_called_once()
+
+    def install_retry_agent(self):
+        exe = self.home / "agent"
+        exe.write_text("#!" + sys.executable + "\n" + RETRY_AGENT)
+        exe.chmod(0o700)
+        self.bot["adapter_command"] = [str(exe)]
+        self.row.update(id="current", status="working")
+
+    def test_retry_completed_read_aborts(self):
+        self.install_retry_agent()
+        (self.home / "completed").touch()
+        with self.assertRaisesRegex(
+            MemoryPolicyError, "blocked Devin tool .*retry failed"
+        ):
+            generate(self.bot, self.row, 30)
+        self.assertIsNone(Conversation(self.bot, self.row).session)
+
+    def test_group_retry_keeps_reply_after_rejection(self):
+        self.install_retry_agent()
+        self.row.update(kind="group", conversation="group:room")
+        (self.home / "rejected").touch()
+        self.assertEqual(generate(self.bot, self.row, 30), "recovered")
+        first, retry = map(json.loads, (self.home / "log").read_text().splitlines())
+        for attempt in (first, retry):
+            self.assertIn(
+                "You are Dev, a teammate in a Conduit conversation.", attempt["prompt"]
+            )
+            self.assertIn(
+                "This is a group discussion. Your reply is posted as Dev.",
+                attempt["prompt"],
+            )
+        self.assertIsNone(Conversation(self.bot, self.row).session)
+
+    def test_confined_retry(self):
+        self.memory.save("blocked-session")
+        self.install_retry_agent()
+        with sqlite3.connect(self.home / "state/turns.sqlite3") as db:
+            db.execute(
+                "CREATE TABLE inbox_messages(id,bot,conversation,status,created_at,sender,body,reply)"
+            )
+            db.executemany(
+                "INSERT INTO inbox_messages VALUES (?, 'dev','direct:dev',?,?,'user',?,?)",
+                [
+                    ("old", "answered", 1, "earlier question", "earlier answer"),
+                    ("failed", "needs_approval", 2, "unanswered", None),
+                    ("current", "working", 3, "question", None),
+                ],
+            )
+        log = self.home / "log"
+        self.assertEqual(generate(self.bot, self.row, 30), "recovered")
+        first, retry = map(json.loads, log.read_text().splitlines())
+        self.assertNotEqual(first["pid"], retry["pid"])
+        self.assertIn("session/load", first["methods"])
+        self.assertEqual(
+            retry["methods"], ["initialize", "session/new", "session/prompt"]
+        )
+        self.assertEqual(retry["config"], DEVIN_CONFIG)
+        self.assertEqual(retry["config_path"], retry["xdg"] + "/devin/config.json")
+        self.assertNotEqual(first["xdg"], retry["xdg"])
+        self.assertNotEqual(first["cwd"], retry["cwd"])
+        self.assertIn("small limits", first["prompt"])
+        self.assertIn("No tools", retry["prompt"])
+        self.assertIn("earlier question\nReply: earlier answer", retry["prompt"])
+        self.assertTrue(retry["prompt"].endswith("Latest message:\nquestion"))
+        self.assertNotIn("unanswered", retry["prompt"])
+        self.assertNotIn("discard", retry["prompt"])
+        self.assertIsNone(Conversation(self.bot, self.row).session)
+
+        log.unlink()
+        (self.home / "fail").touch()
+        tool = Mock(side_effect=[{"messages": [self.row]}, {}, {}])
+        poll(
+            {"adapter_timeout_s": 30, "max_reply_bytes": 1000},
+            Mock(once=True, interval=5),
+            self.bot,
+            tool,
+        )
+        self.assertEqual(tool.call_args.kwargs["status"], "needs_approval")
+        self.assertEqual(
+            tool.call_args.kwargs["note"],
+            "adapter blocked Devin tool (execute); retry failed",
+        )
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertIsNone(Conversation(self.bot, self.row).session)
 
     def test_config_failure(self):
         with patch("conduit_dev_bridge.adapters.invoke") as invoke:
@@ -523,4 +710,43 @@ for line in sys.stdin:
             emit(method="session/update",params=dict(update=update))
         time.sleep(20)
     emit(id=msg["id"],result=dict(sessionId="id"))
+"""
+
+RETRY_AGENT = """
+import json, os, sys
+from pathlib import Path
+methods = []
+config = Path(sys.argv[sys.argv.index("--config")+1])
+def emit(**msg):
+    print(json.dumps(msg), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    methods.append(msg["method"])
+    if msg["method"] != "session/prompt":
+        emit(id=msg["id"], result=dict(sessionId="new"))
+        continue
+    with (Path.home()/"log").open("a") as log:
+        print(json.dumps(dict(pid=os.getpid(), cwd=os.getcwd(), methods=methods,
+            config_path=str(config), config=json.loads(config.read_text()),
+            xdg=os.environ["XDG_CONFIG_HOME"], prompt=msg["params"]["prompt"][0]["text"])), file=log)
+    memory = "session/set_mode" in methods
+    if not memory and (Path.home()/"fail").exists():
+        sys.exit(1)
+    if not memory and (Path.home()/"completed").exists():
+        emit(method="session/update", params=dict(update=dict(
+            sessionUpdate="tool_call", kind="read", toolCallId="read-1", status="completed")))
+    if not memory and (Path.home()/"rejected").exists():
+        emit(method="session/update", params=dict(update=dict(
+            sessionUpdate="tool_call", kind="execute", toolCallId="exec-1")))
+        emit(id=42, method="session/request_permission", params=dict(options=[
+            dict(kind="allow_once", optionId="yes"), dict(kind="reject_once", optionId="no")]))
+        assert json.loads(next(sys.stdin))["result"]["outcome"]["optionId"] == "no"
+        emit(method="session/update", params=dict(update=dict(
+            sessionUpdate="tool_call_update", toolCallId="exec-1", status="failed",
+            _meta={"cognition.ai/rejected": True})))
+    emit(method="session/update",params=dict(update=dict(sessionUpdate="agent_message_chunk",
+        content=dict(type="text",text="discard" if memory else "recovered"))))
+    if memory:
+        emit(method="session/update",params=dict(update=dict(sessionUpdate="tool_call",kind="execute")))
+    emit(id=msg["id"],result=dict(stopReason="end_turn"))
 """

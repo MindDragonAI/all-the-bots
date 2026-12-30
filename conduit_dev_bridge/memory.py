@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 SENSITIVE = re.compile(
-    r"(?:^|/)\.devin/(?:mcp_)?config(?:\.local)?\.json$|"
+    r"^/tmp/devin-overflows-|(?:^|/)\.devin/(?:mcp_)?config(?:\.local)?\.json$|"
     r"\.ssh|credential|\.env|id_(?:rsa|ed25519|ecdsa|dsa)|token|secret|"
     r"\.config/conduit-|\.netrc|\.aws|\.gnupg|cookie|"
     r"\.npmrc|\.pypirc|(?:^|/)(?:auth\.json|hosts\.yml)$|\.key$|"
@@ -131,16 +131,9 @@ def devin_config_dir():
     )
 
 
-OVERFLOW = Path("/tmp") / f"devin-overflows-{os.getuid()}"
-
-
 def read_roots(cwd):
     home = Path.home()
     roots = {Path(cwd), home / ".devin/skills", home / ".local/share/devin/memory"}
-    if not OVERFLOW.is_symlink() and (
-        not OVERFLOW.exists() or OVERFLOW.stat().st_uid == os.getuid()
-    ):
-        roots.add(OVERFLOW)
     if data := os.environ.get("XDG_DATA_HOME"):
         roots.add(Path(data).expanduser() / "devin/memory")
     for config in (home / ".config/devin", devin_config_dir()):
@@ -265,10 +258,6 @@ def check_paths(call, raw, cwd, denied, search, glob, require_path):
             if "://" in value:
                 return False
             path = Path(cwd) / Path(value).expanduser()
-            if path.is_relative_to(OVERFLOW) and (
-                search or not require_path or path == OVERFLOW
-            ):
-                return False
             for candidate, allowed in ((path, roots), (path.resolve(), resolved)):
                 if not any(candidate.is_relative_to(p) for p in allowed):
                     return False
@@ -297,6 +286,15 @@ def tool_identifiers(call, raw, meta):
         for key in ("cognition.ai/toolName", "cognition.ai/inferenceToolName")
         if key in meta
     ]
+    # Devin reports the MCP dispatcher alongside the fully qualified operation.
+    # Keep the operation for the usual server and read-only checks.
+    if (
+        meta.get("cognition.ai/eventType") == "mcp_tool_call"
+        and meta.get("cognition.ai/inferenceToolName") == "mcp_call_tool"
+        and isinstance(meta.get("cognition.ai/toolName"), str)
+        and meta["cognition.ai/toolName"].startswith("mcp__")
+    ):
+        names.remove("mcp_call_tool")
     names.extend(
         obj[k]
         for obj in (call, raw)
@@ -314,20 +312,33 @@ def tool_identifiers(call, raw, meta):
     return names, servers_seen
 
 
-def local_file_read(call):
+def deferrable_local_call(call):
+    if not isinstance(call, dict):
+        return False
     raw = call.get("rawInput", {})
     meta = call.get("_meta", {})
     if not isinstance(raw, dict) or not isinstance(meta, dict):
         return False
     names, servers = tool_identifiers(call, raw, meta)
+    kind = call.get("kind")
+    if not names:
+        return False
+    if kind == "read":
+        allowed = FILE_READS
+    elif kind in ("search", "glob") or (
+        kind in (None, "other", "grep")
+        and meta.get("cognition.ai/inferenceToolName") in ("grep", "glob")
+    ):
+        allowed = {"grep", "glob", "search"}
+    else:
+        return False
     return (
-        bool(names)
-        and not servers
+        not servers
         and NON_READ_INPUTS.isdisjoint(raw)
         and "resource_uri" not in raw
         and "uri" not in raw
         and meta.get("cognition.ai/eventType") != "mcp_tool_call"
-        and all(isinstance(n, str) and n.lower() in FILE_READS for n in names)
+        and all(isinstance(n, str) and n.lower() in allowed for n in names)
     )
 
 

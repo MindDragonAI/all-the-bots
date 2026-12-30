@@ -136,6 +136,7 @@ def generated_config(memory):
                 "run_subagent",
                 "read_subagent",
                 "request_scope",
+                "Read(/tmp/devin-overflows-*/**)",
                 "grep",
                 "glob",
             ]

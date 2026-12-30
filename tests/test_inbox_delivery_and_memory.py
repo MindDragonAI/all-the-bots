@@ -236,6 +236,73 @@ class Participation(unittest.TestCase):
             self.assertIn("ready", self.send("pending"))
             self.assertEqual(self.send("pending"), "Nothing pending for Dev.")
 
+    def test_pull_bot_can_resume_during_wait(self):
+        self.bot["inbox_wait_direct_s"] = 2
+        steps = iter(("needs_approval", "working", "answered"))
+
+        def advance(timeout):
+            status = next(steps)
+            if status == "answered":
+                self.reply(key, "approved answer")
+            else:
+                self.inbox.tool(
+                    "dev",
+                    "inbox_update_status",
+                    {"id": key, "status": status, "note": "waiting for user"},
+                )
+
+        def claim(message_id):
+            nonlocal key
+            key = message_id
+            self.inbox.tool("dev", "inbox_claim", {"id": key})
+            self.inbox.tool(
+                "dev", "inbox_update_status", {"id": key, "status": "working"}
+            )
+
+        key = None
+        self.inbox.notify = claim
+        with patch.object(self.inbox.closed, "wait", side_effect=advance):
+            self.assertEqual(self.send("question"), "approved answer")
+
+    def test_adapter_failure_during_wait(self):
+        self.bot.update(inbox_wait_direct_s=5, inbox_wait_group_s=5)
+
+        def fail(key):
+            self.inbox.tool("dev", "inbox_claim", {"id": key})
+            for status in ("working", "needs_approval"):
+                self.inbox.tool(
+                    "dev",
+                    "inbox_update_status",
+                    {"id": key, "status": status, "note": "adapter invalid reply"},
+                )
+
+        for message in ("question", discussion("User: @dev question")):
+            with self.subTest(message=message):
+                self.inbox.notify = lambda key: threading.Timer(
+                    0.04, fail, args=[key]
+                ).start()
+                start = time.monotonic()
+                self.assertEqual(
+                    self.send(message),
+                    "Dev couldn't answer this message. Please ask again.",
+                )
+                self.assertLess(time.monotonic() - start, 2)
+        with self.store.db() as db:
+            rows = db.execute(
+                "SELECT status,reservation,reservation_pid,delivered_at FROM inbox_messages"
+            ).fetchall()
+            self.assertEqual(
+                [tuple(r) for r in rows], [("needs_approval", None, None, None)] * 2
+            )
+
+    def test_pull_bot_still_waits_while_queued(self):
+        start = time.monotonic()
+        self.assertEqual(
+            self.send("hello"), "Sent to Dev. Ask again later for the reply."
+        )
+        self.assertGreaterEqual(time.monotonic() - start, 0.025)
+        self.assertEqual(self.queued()[0]["status"], "queued")
+
     def test_canceled_during_wait(self):
         def cancel(key):
             self.inbox.turn("dev", "cancel " + key, None, key, True)
